@@ -18,10 +18,6 @@ PyJWT[crypto]==2.10.1
 argon2-cffi==23.1.0
 httpx==0.28.1
 
-# Supabase
-supabase==2.11.0
-gotrue==2.11.0
-
 # Image Processing
 Pillow==11.1.0
 imagehash==4.3.2
