@@ -36,20 +36,22 @@ class StorageService:
 
     def __init__(self, local_root: Optional[Path] = None):
         self.local_root = local_root or Path(__file__).resolve().parents[2] / "storage"
-        self.use_r2 = bool(
-            settings.R2_ENDPOINT_URL
-            and settings.R2_ACCESS_KEY_ID
-            and settings.R2_SECRET_ACCESS_KEY
-        )
+        endpoint_url = (settings.R2_ENDPOINT_URL or "").strip()
+        access_key = (settings.R2_ACCESS_KEY_ID or "").strip()
+        secret_key = (settings.R2_SECRET_ACCESS_KEY or "").strip()
+        self.bucket_name = (settings.R2_BUCKET_NAME or "profilepulse-vault").strip()
+        region_name = (settings.R2_REGION or "auto").strip()
+        self.use_r2 = local_root is None and bool(endpoint_url and access_key and secret_key)
         self._client = None
         if self.use_r2:
+            s3_cfg = {"addressing_style": "path"} if "supabase.co" in endpoint_url else {}
             self._client = boto3.client(
                 "s3",
-                endpoint_url=settings.R2_ENDPOINT_URL,
-                aws_access_key_id=settings.R2_ACCESS_KEY_ID,
-                aws_secret_access_key=settings.R2_SECRET_ACCESS_KEY,
-                config=BotoConfig(signature_version="s3v4"),
-                region_name="auto",
+                endpoint_url=endpoint_url,
+                aws_access_key_id=access_key,
+                aws_secret_access_key=secret_key,
+                config=BotoConfig(signature_version="s3v4", s3=s3_cfg),
+                region_name=region_name,
             )
 
     async def put_bytes(self, object_key: str, data: bytes, content_type: str = "image/jpeg") -> str:
@@ -58,7 +60,7 @@ class StorageService:
         if self.use_r2 and self._client is not None:
             await asyncio.to_thread(
                 self._client.put_object,
-                Bucket=settings.R2_BUCKET_NAME,
+                Bucket=self.bucket_name,
                 Key=clean_key,
                 Body=data,
                 ContentType=content_type,
@@ -77,7 +79,7 @@ class StorageService:
             try:
                 obj = await asyncio.to_thread(
                     self._client.get_object,
-                    Bucket=settings.R2_BUCKET_NAME,
+                    Bucket=self.bucket_name,
                     Key=clean_key,
                 )
                 return await asyncio.to_thread(obj["Body"].read)
@@ -98,7 +100,7 @@ class StorageService:
             try:
                 await asyncio.to_thread(
                     self._client.delete_object,
-                    Bucket=settings.R2_BUCKET_NAME,
+                    Bucket=self.bucket_name,
                     Key=clean_key,
                 )
             except Exception:
@@ -121,7 +123,7 @@ class StorageService:
             return await asyncio.to_thread(
                 self._client.generate_presigned_url,
                 "get_object",
-                Params={"Bucket": settings.R2_BUCKET_NAME, "Key": clean_key},
+                Params={"Bucket": self.bucket_name, "Key": clean_key},
                 ExpiresIn=expires_in,
             )
         return f"{settings.API_PREFIX}/profiles/media/{clean_key}"
@@ -142,7 +144,7 @@ class StorageService:
             return await asyncio.to_thread(
                 self._client.generate_presigned_url,
                 "get_object",
-                Params={"Bucket": settings.R2_BUCKET_NAME, "Key": clean_key},
+                Params={"Bucket": self.bucket_name, "Key": clean_key},
                 ExpiresIn=expires_in,
             )
         exp = int(time.time()) + expires_in

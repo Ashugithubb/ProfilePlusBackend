@@ -25,12 +25,13 @@ class Settings(BaseSettings):
     # Redis
     REDIS_URL: str = "redis://localhost:6379"
 
-    # Cloudflare R2
+    # Cloudflare R2 / S3-Compatible Storage (e.g. R2 or Supabase Storage S3)
     R2_ACCOUNT_ID: str = ""
     R2_ACCESS_KEY_ID: str = ""
     R2_SECRET_ACCESS_KEY: str = ""
     R2_BUCKET_NAME: str = "profilepulse-vault"
     R2_ENDPOINT_URL: str = ""  # https://<account_id>.r2.cloudflarestorage.com
+    R2_REGION: str = "auto"
 
     # Instagram Data Adapters
     INSTAGRAM_PRIMARY_ADAPTER: str = "hikerapi"  # hikerapi | apify
