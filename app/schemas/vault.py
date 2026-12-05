@@ -12,6 +12,20 @@ class SaveMediaRequest(BaseModel):
     file_name: Optional[str] = None
 
 
+class SaveSnapshotRequest(BaseModel):
+    snapshot_id: str
+    folder_id: Optional[str] = None
+    file_name: Optional[str] = None
+
+
+class SavePreviewMediaRequest(BaseModel):
+    platform: str = "instagram"
+    username: str
+    image_url: str
+    folder_id: Optional[str] = None
+    file_name: Optional[str] = None
+
+
 class UpdateVaultFileRequest(BaseModel):
     file_name: Optional[str] = None
     is_favourite: Optional[bool] = None

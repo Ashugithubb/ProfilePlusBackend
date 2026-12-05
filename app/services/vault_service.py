@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from typing import Optional
+from urllib.parse import urlparse
 import uuid
 
 import httpx
@@ -11,10 +12,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.billing import Subscription
-from app.models.monitoring import MonitoredProfile, ProfileChange
+from app.models.monitoring import MonitoredProfile, ProfileChange, ProfileSnapshot
 from app.models.user import Plan
 from app.models.vault import VaultFile, VaultFolder
 from app.services.storage_service import storage_service
+
+ALLOWED_PREVIEW_HOST_SUFFIXES = (
+    "cdninstagram.com",
+    "instagram.com",
+    "fbcdn.net",
+    "fbsbx.com",
+)
 
 ALLOWED_IMAGE_MIMES = {
     "image/jpeg": "jpg",
@@ -304,6 +312,47 @@ async def upload_vault_media(
     )
 
 
+def _is_allowed_preview_image_url(image_url: str) -> bool:
+    parsed = urlparse((image_url or "").strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    return any(host == suffix or host.endswith(f".{suffix}") for suffix in ALLOWED_PREVIEW_HOST_SUFFIXES)
+
+
+async def _load_image_bytes(
+    media_key: Optional[str],
+    media_url: Optional[str],
+    enforce_preview_allowlist: bool = False,
+) -> tuple[bytes, str]:
+    raw_bytes: Optional[bytes] = None
+    mime_type = "image/jpeg"
+
+    if media_key:
+        raw_bytes = await storage_service.get_bytes(media_key)
+        if media_key.lower().endswith(".png"):
+            mime_type = "image/png"
+        elif media_key.lower().endswith(".webp"):
+            mime_type = "image/webp"
+
+    if raw_bytes is None and media_url:
+        if enforce_preview_allowlist and not _is_allowed_preview_image_url(media_url):
+            raise VaultValidationError("Preview image URL must be a valid HTTPS Instagram CDN image.")
+        try:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                resp = await client.get(media_url)
+                if resp.status_code == 200 and resp.content:
+                    raw_bytes = resp.content
+                    mime_type = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
+        except Exception:
+            raw_bytes = None
+
+    if not raw_bytes:
+        raise VaultNotFoundError("Original media bytes are no longer available for retention.")
+
+    return raw_bytes, mime_type
+
+
 async def save_change_media_to_vault(
     db: AsyncSession,
     user_id: uuid.UUID,
@@ -331,28 +380,7 @@ async def save_change_media_to_vault(
 
     media_key = change.new_media_key if which == "new" else change.old_media_key
     media_url = change.new_value if which == "new" else change.old_value
-
-    raw_bytes: Optional[bytes] = None
-    mime_type = "image/jpeg"
-    if media_key:
-        raw_bytes = await storage_service.get_bytes(media_key)
-        if media_key.lower().endswith(".png"):
-            mime_type = "image/png"
-        elif media_key.lower().endswith(".webp"):
-            mime_type = "image/webp"
-
-    if raw_bytes is None and media_url:
-        try:
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-                resp = await client.get(media_url)
-                if resp.status_code == 200 and resp.content:
-                    raw_bytes = resp.content
-                    mime_type = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
-        except Exception:
-            raw_bytes = None
-
-    if not raw_bytes:
-        raise VaultNotFoundError("Original media bytes are no longer available for retention.")
+    raw_bytes, mime_type = await _load_image_bytes(media_key, media_url)
 
     ext = ALLOWED_IMAGE_MIMES.get(mime_type.lower(), "jpg")
     default_name = f"{profile.username}_{change.detected_at.strftime('%Y%m%d_%H%M')}_{which}.{ext}"
@@ -366,6 +394,69 @@ async def save_change_media_to_vault(
         source_platform=change.platform,
         source_profile_id=change.profile_id,
         source_change_id=change.id,
+    )
+
+
+async def save_snapshot_media_to_vault(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    snapshot_id: uuid.UUID,
+    folder_id: Optional[str] = None,
+    custom_name: Optional[str] = None,
+) -> dict:
+    """Save the captured image from any owned ProfileSnapshot (including initial fetch) to Private Vault."""
+    fid = await _validate_folder_ownership(db, user_id, folder_id)
+
+    row = (
+        await db.execute(
+            select(ProfileSnapshot, MonitoredProfile)
+            .join(MonitoredProfile, ProfileSnapshot.profile_id == MonitoredProfile.id)
+            .where(ProfileSnapshot.id == snapshot_id, MonitoredProfile.user_id == user_id)
+        )
+    ).first()
+    if row is None:
+        raise VaultNotFoundError("Profile snapshot not found.")
+    snap, profile = row
+
+    raw_bytes, mime_type = await _load_image_bytes(snap.profile_pic_storage_key, snap.profile_pic_url)
+    ext = ALLOWED_IMAGE_MIMES.get(mime_type.lower(), "jpg")
+    default_name = f"{profile.username}_{snap.captured_at.strftime('%Y%m%d_%H%M')}_snapshot.{ext}"
+    return await _persist_media_bytes(
+        db=db,
+        user_id=user_id,
+        raw_bytes=raw_bytes,
+        file_name=custom_name or default_name,
+        mime_type=mime_type,
+        folder_id=fid,
+        source_platform=profile.platform,
+        source_profile_id=profile.id,
+    )
+
+
+async def save_preview_media_to_vault(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    platform: str,
+    username: str,
+    image_url: str,
+    folder_id: Optional[str] = None,
+    custom_name: Optional[str] = None,
+) -> dict:
+    """Save a first-time fetched Instagram CDN preview avatar directly into Private Vault."""
+    fid = await _validate_folder_ownership(db, user_id, folder_id)
+    clean_username = (username or "profile").strip().lstrip("@").lower() or "profile"
+    raw_bytes, mime_type = await _load_image_bytes(None, image_url, enforce_preview_allowlist=True)
+    ext = ALLOWED_IMAGE_MIMES.get(mime_type.lower(), "jpg")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M")
+    default_name = f"{clean_username}_{stamp}_preview.{ext}"
+    return await _persist_media_bytes(
+        db=db,
+        user_id=user_id,
+        raw_bytes=raw_bytes,
+        file_name=custom_name or default_name,
+        mime_type=mime_type,
+        folder_id=fid,
+        source_platform=platform or "instagram",
     )
 
 

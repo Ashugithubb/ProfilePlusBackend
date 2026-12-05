@@ -13,10 +13,11 @@ from sqlalchemy.ext.compiler import compiles
 
 import app.models  # noqa: F401
 from app.core.database import Base
-from app.models.monitoring import MonitoredProfile, ProfileChange
+from app.models.monitoring import MonitoredProfile, ProfileChange, ProfileSnapshot
 from app.models.user import User, UserSettings
 from app.services.storage_service import StorageService, verify_media_signature
 from app.services.vault_service import (
+    VaultNotFoundError,
     VaultQuotaExceededError,
     VaultValidationError,
     create_folder,
@@ -26,6 +27,8 @@ from app.services.vault_service import (
     get_vault_usage,
     list_vault_files,
     save_change_media_to_vault,
+    save_preview_media_to_vault,
+    save_snapshot_media_to_vault,
     update_vault_file,
     upload_vault_media,
 )
@@ -155,3 +158,40 @@ async def test_quota_enforcement_and_signed_url_expiration(db_and_storage, monke
     # Expired HMAC signature rejected
     past_exp = int(time.time()) - 10
     assert verify_media_signature("f1:file", str(uid), past_exp, "bad") is False
+
+
+@pytest.mark.asyncio
+async def test_save_initial_snapshot_and_preview_allowlist(db_and_storage):
+    db, store = db_and_storage
+
+    u1, u2 = uuid.uuid4(), uuid.uuid4()
+    db.add(User(id=u1, email="snap1@example.com"))
+    db.add(User(id=u2, email="snap2@example.com"))
+    db.add(UserSettings(user_id=u1))
+    db.add(UserSettings(user_id=u2))
+
+    prof_id = uuid.uuid4()
+    snap_id = uuid.uuid4()
+    db.add(MonitoredProfile(id=prof_id, user_id=u1, platform="instagram", username="firstfetch"))
+    snap_key = f"snapshots/{prof_id}/{snap_id}.png"
+    await store.put_bytes(snap_key, _make_png_bytes((20, 180, 90)), "image/png")
+    db.add(
+        ProfileSnapshot(
+            id=snap_id,
+            profile_id=prof_id,
+            profile_pic_storage_key=snap_key,
+        )
+    )
+    await db.commit()
+
+    saved = await save_snapshot_media_to_vault(db, u1, snap_id)
+    assert saved["source_profile_id"] == str(prof_id)
+    assert saved["file_type"] == "image"
+
+    # Cross-user snapshot access must be denied
+    with pytest.raises(VaultNotFoundError):
+        await save_snapshot_media_to_vault(db, u2, snap_id)
+
+    # Preview save blocks non-Instagram / non-HTTPS URLs (SSRF guard)
+    with pytest.raises(VaultValidationError):
+        await save_preview_media_to_vault(db, u1, "instagram", "firstfetch", "http://127.0.0.1/avatar.jpg")

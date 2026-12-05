@@ -16,6 +16,8 @@ from app.schemas.vault import (
     MoveVaultFileRequest,
     RenameFolderRequest,
     SaveMediaRequest,
+    SavePreviewMediaRequest,
+    SaveSnapshotRequest,
     UpdateVaultFileRequest,
     VaultFileListResponse,
     VaultFileResponse,
@@ -58,6 +60,8 @@ from app.services.vault_service import (
     list_vault_files,
     rename_folder,
     save_change_media_to_vault,
+    save_preview_media_to_vault,
+    save_snapshot_media_to_vault,
     update_vault_file,
     upload_vault_media,
 )
@@ -323,6 +327,52 @@ async def save_media_from_history(
             user_id=uid,
             change_id=_parse_uuid(payload.change_id, "change ID"),
             which=payload.which if payload.which in ("new", "old") else "new",
+            folder_id=payload.folder_id,
+            custom_name=payload.file_name,
+        )
+    except Exception as exc:
+        raise _handle_vault_error(exc)
+
+
+@router.post("/save-snapshot", response_model=VaultFileResponse, status_code=status.HTTP_201_CREATED)
+async def save_media_from_snapshot(
+    payload: SaveSnapshotRequest,
+    x_vault_session: Optional[str] = Header(None),
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """Save the captured image from any owned ProfileSnapshot (including initial fetch) into Private Vault."""
+    uid = _parse_uuid(user_id, "user ID")
+    await _require_unlocked_vault(db, uid, x_vault_session)
+    try:
+        return await save_snapshot_media_to_vault(
+            db=db,
+            user_id=uid,
+            snapshot_id=_parse_uuid(payload.snapshot_id, "snapshot ID"),
+            folder_id=payload.folder_id,
+            custom_name=payload.file_name,
+        )
+    except Exception as exc:
+        raise _handle_vault_error(exc)
+
+
+@router.post("/save-preview", response_model=VaultFileResponse, status_code=status.HTTP_201_CREATED)
+async def save_media_from_preview(
+    payload: SavePreviewMediaRequest,
+    x_vault_session: Optional[str] = Header(None),
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """Save a previewed profile picture directly into Private Vault on first fetch."""
+    uid = _parse_uuid(user_id, "user ID")
+    await _require_unlocked_vault(db, uid, x_vault_session)
+    try:
+        return await save_preview_media_to_vault(
+            db=db,
+            user_id=uid,
+            platform=payload.platform,
+            username=payload.username,
+            image_url=payload.image_url,
             folder_id=payload.folder_id,
             custom_name=payload.file_name,
         )
