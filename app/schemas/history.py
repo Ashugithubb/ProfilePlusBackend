@@ -7,6 +7,7 @@ from pydantic import BaseModel, field_validator
 
 class HistoryItemResponse(BaseModel):
     id: str
+    monitoring_job_id: Optional[str] = None
     profile_id: str
     platform: str
     username: str

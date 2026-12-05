@@ -4,6 +4,7 @@ import uuid
 import pytest
 import pytest_asyncio
 from PIL import Image, ImageDraw
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -234,7 +235,7 @@ async def test_end_to_end_monitoring_changes_credits_and_idempotency(db_session:
     assert fail_res["credits_charged"] == 0
     assert await get_credit_balance(db_session, user_id) == 2
 
-    # Successful check with bio + follower changes detects 2 changes, creates 2 notifications, deducts 1 credit (1 left)
+    # Successful check with bio + follower changes detects 2 changes, emits 1 bundled notification, deducts 1 credit (1 left)
     updated_data = ProfileData(
         platform="instagram",
         username="demo_user",
@@ -258,6 +259,17 @@ async def test_end_to_end_monitoring_changes_credits_and_idempotency(db_session:
     assert ok_res["status"] == "succeeded"
     assert ok_res["changes_detected"] == 2
     assert await get_credit_balance(db_session, user_id) == 1
+
+    notif_rows = (
+        await db_session.execute(
+            select(Notification).where(
+                Notification.user_id == user_id,
+                Notification.notification_type == "profile_change",
+            )
+        )
+    ).scalars().all()
+    assert len(notif_rows) == 1
+    assert "2 updates detected" in notif_rows[0].title
 
     # Duplicate idempotency key does not re-run or double charge
     dup_res = await execute_monitoring_check(

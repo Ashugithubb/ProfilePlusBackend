@@ -45,6 +45,7 @@ class SnapshotResponse(BaseModel):
 
 class ChangeResponse(BaseModel):
     id: str
+    monitoring_job_id: Optional[str] = None
     change_type: str
     field_name: str
     old_value: Optional[str] = None
@@ -54,10 +55,10 @@ class ChangeResponse(BaseModel):
     diff_segments: Optional[list[dict[str, str]]] = None
     detected_at: datetime
 
-    @field_validator("id", mode="before")
+    @field_validator("id", "monitoring_job_id", mode="before")
     @classmethod
-    def coerce_id(cls, v: Any) -> str:
-        return str(v)
+    def coerce_id(cls, v: Any) -> Optional[str]:
+        return str(v) if v is not None else None
 
 
 class MonitoredProfileResponse(BaseModel):

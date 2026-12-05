@@ -273,6 +273,7 @@ async def get_profile_detail(
         recent_changes.append(
             ChangeResponse(
                 id=str(ch.id),
+                monitoring_job_id=ch.monitoring_job_id,
                 change_type=ch.change_type,
                 field_name=ch.field_name,
                 old_value=ch.old_value,

@@ -74,6 +74,7 @@ async def _serialize_change_row(
 
     return {
         "id": str(change.id),
+        "monitoring_job_id": str(change.monitoring_job_id) if change.monitoring_job_id else None,
         "profile_id": str(change.profile_id),
         "platform": change.platform,
         "username": profile.username,

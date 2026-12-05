@@ -16,6 +16,7 @@ from app.models.monitoring import (
     ProfileSnapshot,
 )
 from app.models.notification import Notification
+from app.models.user import UserSettings
 from app.services.change_detector import compute_phash, detect_snapshot_changes
 from app.services.credit_service import (
     FREQUENCY_LABELS,
@@ -36,8 +37,28 @@ from app.services.platform_adapter import (
     get_instagram_adapter,
     parse_profile_input,
 )
-from app.services.push_service import dispatch_external_notifications
+from app.services.push_service import dispatch_external_notifications, matches_notification_filters
 from app.services.storage_service import storage_service
+
+FIELD_DISPLAY_NAMES: dict[str, str] = {
+    "profile_pic": "Profile Picture",
+    "biography": "Bio",
+    "display_name": "Display Name",
+    "external_url": "External Link",
+    "followers_count": "Followers",
+    "following_count": "Following",
+    "posts_count": "Posts Count",
+    "is_private": "Privacy Status",
+    "is_verified": "Verification Badge",
+}
+
+
+def _format_label_list(labels: list[str]) -> str:
+    if len(labels) == 1:
+        return labels[0]
+    if len(labels) == 2:
+        return f"{labels[0]} and {labels[1]}"
+    return ", ".join(labels[:-1]) + f", and {labels[-1]}"
 
 
 class ProfileBlockedError(Exception):
@@ -420,7 +441,7 @@ async def execute_monitoring_check(
         else []
     )
 
-    created_notifications: list[tuple[Notification, Optional[str], Optional[str], str]] = []
+    created_changes: list[ProfileChange] = []
     for item in detected:
         change = ProfileChange(
             user_id=profile.user_id,
@@ -438,24 +459,50 @@ async def execute_monitoring_check(
             detected_at=now,
         )
         db.add(change)
+        created_changes.append(change)
+
+    if created_changes:
         await db.flush()
 
-        label = item.field_name.replace("_", " ").title()
-        notif = Notification(
-            user_id=profile.user_id,
-            change_id=change.id,
-            notification_type="profile_change",
-            title=f"{label} changed on @{profile.username}",
-            message=f"{profile.platform.title()} profile @{profile.username} updated its {label.lower()}.",
-            created_at=now,
-        )
-        db.add(notif)
-        await db.flush()
-        created_notifications.append(
-            (notif, profile.platform, item.change_type, f"/profiles/{profile.id}")
-        )
+        settings_res = await db.execute(select(UserSettings).where(UserSettings.user_id == profile.user_id))
+        user_settings = settings_res.scalar_one_or_none()
+        notify_changes = [
+            c for c in created_changes if matches_notification_filters(user_settings, profile.platform, c.change_type)
+        ]
 
-    await dispatch_external_notifications(db, profile.user_id, created_notifications, now_utc=now)
+        if notify_changes:
+            # Prefer image or text change as the primary reference for this grouped alert
+            primary = next(
+                (c for c in notify_changes if c.change_type == "image"),
+                next((c for c in notify_changes if c.change_type == "text"), notify_changes[0]),
+            )
+            labels = [
+                FIELD_DISPLAY_NAMES.get(c.field_name, c.field_name.replace("_", " ").title())
+                for c in notify_changes
+            ]
+            if len(notify_changes) == 1:
+                title = f"{labels[0]} changed on @{profile.username}"
+                message = f"{profile.platform.title()} profile @{profile.username} updated its {labels[0].lower()}."
+            else:
+                title = f"{len(notify_changes)} updates detected on @{profile.username}"
+                message = f"{profile.platform.title()} profile @{profile.username} updated: {_format_label_list(labels)}."
+
+            notif = Notification(
+                user_id=profile.user_id,
+                change_id=primary.id,
+                notification_type="profile_change",
+                title=title,
+                message=message,
+                created_at=now,
+            )
+            db.add(notif)
+            await db.flush()
+            await dispatch_external_notifications(
+                db,
+                profile.user_id,
+                [(notif, profile.platform, primary.change_type, f"/profiles/{profile.id}")],
+                now_utc=now,
+            )
 
     profile.display_name = data.display_name
     profile.profile_pic_url = pic_url
