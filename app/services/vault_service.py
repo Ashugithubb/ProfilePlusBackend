@@ -87,16 +87,31 @@ def _compute_warning_level(used: int, total: int) -> tuple[float, str, bool]:
     return pct, "ok", False
 
 
+async def _resolve_vault_thumb_url(
+    file_id: uuid.UUID,
+    user_id: uuid.UUID,
+    storage_key: str,
+    thumb_key: Optional[str],
+) -> Optional[str]:
+    if thumb_key:
+        return await storage_service.get_vault_signed_url(
+            str(file_id), str(user_id), thumb_key, kind="thumb"
+        )
+    return await storage_service.get_vault_signed_url(
+        str(file_id), str(user_id), storage_key, kind="file"
+    )
+
+
 async def _serialize_vault_file(vf: VaultFile) -> dict:
     signed_url = await storage_service.get_vault_signed_url(
         str(vf.id), str(vf.user_id), vf.storage_object_key, kind="file"
     )
     thumb_url = (
-        await storage_service.get_vault_signed_url(
-            str(vf.id), str(vf.user_id), vf.thumbnail_object_key, kind="thumb"
+        await _resolve_vault_thumb_url(
+            vf.id, vf.user_id, vf.storage_object_key, vf.thumbnail_object_key
         )
-        if vf.thumbnail_object_key
-        else signed_url if vf.file_type == "image" else None
+        if vf.thumbnail_object_key or vf.file_type == "image"
+        else None
     )
     return {
         "id": str(vf.id),
@@ -588,6 +603,34 @@ async def list_folders(db: AsyncSession, user_id: uuid.UUID) -> list[dict]:
     )
     stats = {fid: (int(cnt), int(sz)) for fid, cnt, sz in counts_res.all()}
 
+    folder_ids = {f.id for f in folders}
+    covers: dict[uuid.UUID, Optional[str]] = {}
+    if folder_ids:
+        cover_rows = (
+            await db.execute(
+                select(
+                    VaultFile.id,
+                    VaultFile.user_id,
+                    VaultFile.folder_id,
+                    VaultFile.storage_object_key,
+                    VaultFile.thumbnail_object_key,
+                )
+                .where(
+                    VaultFile.user_id == user_id,
+                    VaultFile.folder_id.isnot(None),
+                    VaultFile.file_type == "image",
+                )
+                .order_by(VaultFile.created_at.desc())
+            )
+        ).all()
+        for file_id, uid, fid, storage_key, thumb_key in cover_rows:
+            if fid in folder_ids and fid not in covers:
+                covers[fid] = await _resolve_vault_thumb_url(
+                    file_id, uid, storage_key, thumb_key
+                )
+                if len(covers) == len(folder_ids):
+                    break
+
     return [
         {
             "id": str(f.id),
@@ -595,6 +638,7 @@ async def list_folders(db: AsyncSession, user_id: uuid.UUID) -> list[dict]:
             "sort_order": f.sort_order,
             "file_count": stats.get(f.id, (0, 0))[0],
             "total_bytes": stats.get(f.id, (0, 0))[1],
+            "cover_url": covers.get(f.id),
             "created_at": f.created_at,
         }
         for f in folders
@@ -615,6 +659,7 @@ async def create_folder(db: AsyncSession, user_id: uuid.UUID, folder_name: str) 
         "sort_order": folder.sort_order,
         "file_count": 0,
         "total_bytes": 0,
+        "cover_url": None,
         "created_at": folder.created_at,
     }
 

@@ -50,6 +50,7 @@ class VaultFolderResponse(BaseModel):
     sort_order: int = 0
     file_count: int = 0
     total_bytes: int = 0
+    cover_url: Optional[str] = None
     created_at: datetime
 
     @field_validator("id", mode="before")
