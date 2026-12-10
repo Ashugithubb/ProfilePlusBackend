@@ -604,7 +604,7 @@ async def list_folders(db: AsyncSession, user_id: uuid.UUID) -> list[dict]:
     stats = {fid: (int(cnt), int(sz)) for fid, cnt, sz in counts_res.all()}
 
     folder_ids = {f.id for f in folders}
-    covers: dict[uuid.UUID, Optional[str]] = {}
+    covers: dict[uuid.UUID, tuple[Optional[str], Optional[str]]] = {}
     if folder_ids:
         cover_rows = (
             await db.execute(
@@ -612,22 +612,23 @@ async def list_folders(db: AsyncSession, user_id: uuid.UUID) -> list[dict]:
                     VaultFile.id,
                     VaultFile.user_id,
                     VaultFile.folder_id,
+                    VaultFile.file_type,
                     VaultFile.storage_object_key,
                     VaultFile.thumbnail_object_key,
                 )
                 .where(
                     VaultFile.user_id == user_id,
                     VaultFile.folder_id.isnot(None),
-                    VaultFile.file_type == "image",
                 )
                 .order_by(VaultFile.created_at.desc())
             )
         ).all()
-        for file_id, uid, fid, storage_key, thumb_key in cover_rows:
+        for file_id, uid, fid, ftype, storage_key, thumb_key in cover_rows:
             if fid in folder_ids and fid not in covers:
-                covers[fid] = await _resolve_vault_thumb_url(
+                cover_url = await _resolve_vault_thumb_url(
                     file_id, uid, storage_key, thumb_key
                 )
+                covers[fid] = (cover_url, ftype)
                 if len(covers) == len(folder_ids):
                     break
 
@@ -638,7 +639,8 @@ async def list_folders(db: AsyncSession, user_id: uuid.UUID) -> list[dict]:
             "sort_order": f.sort_order,
             "file_count": stats.get(f.id, (0, 0))[0],
             "total_bytes": stats.get(f.id, (0, 0))[1],
-            "cover_url": covers.get(f.id),
+            "cover_url": covers.get(f.id, (None, None))[0],
+            "cover_type": covers.get(f.id, (None, None))[1],
             "created_at": f.created_at,
         }
         for f in folders
@@ -660,6 +662,7 @@ async def create_folder(db: AsyncSession, user_id: uuid.UUID, folder_name: str) 
         "file_count": 0,
         "total_bytes": 0,
         "cover_url": None,
+        "cover_type": None,
         "created_at": folder.created_at,
     }
 
