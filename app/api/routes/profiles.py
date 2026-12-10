@@ -10,6 +10,7 @@ from app.core.auth import get_current_user_claims, get_current_user_id
 from app.core.database import get_db
 from app.api.routes.auth import ensure_user_provisioned
 from app.models.monitoring import MonitoredProfile, ProfileChange, ProfileSnapshot
+from app.models.vault import VaultFile
 from app.schemas.monitoring import (
     AddProfileRequest,
     ChangeResponse,
@@ -225,6 +226,39 @@ async def _get_owned_profile(
     return profile
 
 
+async def _get_profile_vault_saved_state(
+    db: AsyncSession,
+    uid: uuid.UUID,
+    profile_id: uuid.UUID,
+) -> tuple[set[uuid.UUID], set[str]]:
+    res = await db.execute(
+        select(VaultFile.source_change_id, VaultFile.file_name).where(
+            VaultFile.user_id == uid,
+            VaultFile.source_profile_id == profile_id,
+        )
+    )
+    saved_change_ids: set[uuid.UUID] = set()
+    saved_file_names: set[str] = set()
+    for scid, fname in res.all():
+        if scid is not None:
+            saved_change_ids.add(scid)
+        if fname:
+            saved_file_names.add(fname)
+    return saved_change_ids, saved_file_names
+
+
+def _is_snapshot_saved(
+    username: str,
+    snap: ProfileSnapshot,
+    saved_file_names: set[str],
+    saved_snapshot_ids: set[uuid.UUID],
+) -> bool:
+    if snap.id in saved_snapshot_ids:
+        return True
+    prefix = f"{username}_{snap.captured_at.strftime('%Y%m%d_%H%M')}_"
+    return any(fname.startswith(prefix) for fname in saved_file_names)
+
+
 @router.get("/{profile_id}", response_model=ProfileDetailResponse)
 async def get_profile_detail(
     profile_id: str,
@@ -233,6 +267,21 @@ async def get_profile_detail(
 ):
     """Get profile details, latest snapshot, and recent detected changes."""
     profile = await _get_owned_profile(db, profile_id, user_id)
+    uid = _parse_uuid(user_id, "user ID")
+    saved_change_ids, saved_file_names = await _get_profile_vault_saved_state(db, uid, profile.id)
+
+    changes_res = await db.execute(
+        select(ProfileChange)
+        .where(ProfileChange.profile_id == profile.id)
+        .order_by(ProfileChange.detected_at.desc())
+        .limit(25)
+    )
+    change_rows = changes_res.scalars().all()
+    saved_snapshot_ids: set[uuid.UUID] = {
+        ch.new_snapshot_id
+        for ch in change_rows
+        if ch.id in saved_change_ids and ch.new_snapshot_id is not None
+    }
 
     snap_res = await db.execute(
         select(ProfileSnapshot)
@@ -257,16 +306,11 @@ async def get_profile_detail(
             is_verified=snap.is_verified,
             external_url=snap.external_url,
             captured_at=snap.captured_at,
+            is_saved_to_vault=_is_snapshot_saved(profile.username, snap, saved_file_names, saved_snapshot_ids),
         )
 
-    changes_res = await db.execute(
-        select(ProfileChange)
-        .where(ProfileChange.profile_id == profile.id)
-        .order_by(ProfileChange.detected_at.desc())
-        .limit(25)
-    )
     recent_changes: list[ChangeResponse] = []
-    for ch in changes_res.scalars().all():
+    for ch in change_rows:
         diff_segments = compute_text_diff(ch.old_value, ch.new_value) if ch.change_type == "text" else None
         old_media_url = await storage_service.get_signed_url(ch.old_media_key)
         new_media_url = await storage_service.get_signed_url(ch.new_media_key)
@@ -282,10 +326,11 @@ async def get_profile_detail(
                 new_media_url=new_media_url,
                 diff_segments=diff_segments,
                 detected_at=ch.detected_at,
+                is_saved_to_vault=ch.id in saved_change_ids,
             )
         )
 
-    balance = await get_credit_balance(db, _parse_uuid(user_id, "user ID"))
+    balance = await get_credit_balance(db, uid)
     return ProfileDetailResponse(
         profile=MonitoredProfileResponse.model_validate(profile),
         latest_snapshot=snap_dto,
@@ -385,6 +430,15 @@ async def list_profile_snapshots(
 ):
     """List captured snapshots for a monitored profile."""
     profile = await _get_owned_profile(db, profile_id, user_id)
+    uid = _parse_uuid(user_id, "user ID")
+    saved_change_ids, saved_file_names = await _get_profile_vault_saved_state(db, uid, profile.id)
+    saved_snapshot_ids: set[uuid.UUID] = set()
+    if saved_change_ids:
+        ch_res = await db.execute(
+            select(ProfileChange.new_snapshot_id).where(ProfileChange.id.in_(saved_change_ids))
+        )
+        saved_snapshot_ids = {sid for sid in ch_res.scalars().all() if sid is not None}
+
     res = await db.execute(
         select(ProfileSnapshot)
         .where(ProfileSnapshot.profile_id == profile.id)
@@ -408,6 +462,7 @@ async def list_profile_snapshots(
                 is_verified=snap.is_verified,
                 external_url=snap.external_url,
                 captured_at=snap.captured_at,
+                is_saved_to_vault=_is_snapshot_saved(profile.username, snap, saved_file_names, saved_snapshot_ids),
             )
         )
     return snapshots

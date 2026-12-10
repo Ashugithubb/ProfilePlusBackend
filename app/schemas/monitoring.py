@@ -34,6 +34,7 @@ class SnapshotResponse(BaseModel):
     is_verified: Optional[bool] = None
     external_url: Optional[str] = None
     captured_at: datetime
+    is_saved_to_vault: bool = False
 
     @field_validator("id", mode="before")
     @classmethod
@@ -54,6 +55,7 @@ class ChangeResponse(BaseModel):
     new_media_url: Optional[str] = None
     diff_segments: Optional[list[dict[str, str]]] = None
     detected_at: datetime
+    is_saved_to_vault: bool = False
 
     @field_validator("id", "monitoring_job_id", mode="before")
     @classmethod
