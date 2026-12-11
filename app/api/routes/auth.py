@@ -1,5 +1,6 @@
 """Authentication API Routes — Supabase Auth wrapper and local DB provisioning."""
 from datetime import datetime, timezone
+import time
 import uuid
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -27,6 +28,56 @@ from app.schemas.auth import (
 router = APIRouter()
 
 SUPABASE_AUTH_URL = f"{settings.SUPABASE_URL}/auth/v1"
+
+# Short-lived, engine-scoped cache of already-provisioned user IDs so high-frequency
+# GET endpoints skip redundant SELECT * FROM users round-trips across remote DB links.
+_PROVISIONED_USER_CACHE: dict[tuple[int, uuid.UUID], float] = {}
+_PROVISIONED_TTL_SECONDS = 300.0
+_PROVISIONED_MAX_ENTRIES = 5000
+
+
+def _engine_cache_key(db: AsyncSession, user_id: uuid.UUID) -> tuple[int, uuid.UUID]:
+    try:
+        bind_id = id(db.get_bind())
+    except Exception:
+        bind_id = 0
+    return (bind_id, user_id)
+
+
+def _mark_user_provisioned(db: AsyncSession, user_id: uuid.UUID) -> None:
+    if len(_PROVISIONED_USER_CACHE) >= _PROVISIONED_MAX_ENTRIES:
+        _PROVISIONED_USER_CACHE.clear()
+    _PROVISIONED_USER_CACHE[_engine_cache_key(db, user_id)] = time.monotonic() + _PROVISIONED_TTL_SECONDS
+
+
+def _evict_provisioned_user(db: AsyncSession, user_id: uuid.UUID) -> None:
+    _PROVISIONED_USER_CACHE.pop(_engine_cache_key(db, user_id), None)
+
+
+async def ensure_user_id_provisioned(
+    db: AsyncSession,
+    user_id: str,
+    email: str,
+    full_name: str | None = None,
+    avatar_url: str | None = None,
+    email_verified: bool = False,
+    auth_provider: str = "email",
+) -> uuid.UUID:
+    """Ensure local user provisioning exists, skipping repeat SELECTs when recently verified."""
+    parsed_id = uuid.UUID(str(user_id))
+    expires = _PROVISIONED_USER_CACHE.get(_engine_cache_key(db, parsed_id))
+    if expires and expires > time.monotonic():
+        return parsed_id
+    await ensure_user_provisioned(
+        db=db,
+        user_id=user_id,
+        email=email,
+        full_name=full_name,
+        avatar_url=avatar_url,
+        email_verified=email_verified,
+        auth_provider=auth_provider,
+    )
+    return parsed_id
 
 
 async def ensure_user_provisioned(
@@ -86,6 +137,7 @@ async def ensure_user_provisioned(
             await db.commit()
             await db.refresh(user)
 
+    _mark_user_provisioned(db, parsed_id)
     return user
 
 
@@ -242,11 +294,10 @@ async def get_dashboard_stats(
     claims: dict = Depends(get_current_user_claims),
     db: AsyncSession = Depends(get_db),
 ):
-    """Get dashboard overview statistics."""
-    parsed_id = uuid.UUID(str(claims["sub"]))
+    """Get dashboard overview statistics in a single consolidated SQL query."""
     user_meta = claims.get("user_metadata") or {}
     app_meta = claims.get("app_metadata") or {}
-    await ensure_user_provisioned(
+    parsed_id = await ensure_user_id_provisioned(
         db=db,
         user_id=claims["sub"],
         email=claims.get("email", ""),
@@ -256,39 +307,39 @@ async def get_dashboard_stats(
         auth_provider=app_meta.get("provider", "email"),
     )
 
-    profiles_count = await db.execute(
+    month_start = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+    profiles_subq = (
         select(func.count())
         .select_from(MonitoredProfile)
         .where(MonitoredProfile.user_id == parsed_id, MonitoredProfile.status == "active")
+        .scalar_subquery()
     )
-
-    month_start = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    changes_count = await db.execute(
+    changes_subq = (
         select(func.count())
         .select_from(ProfileChange)
         .where(ProfileChange.user_id == parsed_id, ProfileChange.detected_at >= month_start)
+        .scalar_subquery()
     )
-
-    unread_count = await db.execute(
+    unread_subq = (
         select(func.count())
         .select_from(Notification)
         .where(Notification.user_id == parsed_id, Notification.is_read.is_(False))
+        .scalar_subquery()
     )
-
-    credit_result = await db.execute(
+    credit_subq = (
         select(CreditTransaction.balance_after)
         .where(CreditTransaction.user_id == parsed_id)
-        .order_by(CreditTransaction.created_at.desc())
+        .order_by(CreditTransaction.created_at.desc(), CreditTransaction.id.desc())
         .limit(1)
+        .scalar_subquery()
     )
-    balance = credit_result.scalar_one_or_none() or 0
-
-    storage_result = await db.execute(
-        select(func.coalesce(func.sum(VaultFile.file_size_bytes), 0)).where(VaultFile.user_id == parsed_id)
+    storage_subq = (
+        select(func.coalesce(func.sum(VaultFile.file_size_bytes), 0))
+        .where(VaultFile.user_id == parsed_id)
+        .scalar_subquery()
     )
-    storage_used = storage_result.scalar_one() or 0
-
-    plan_result = await db.execute(
+    plan_subq = (
         select(Plan.display_name)
         .join(Subscription, Subscription.plan_id == Plan.id)
         .where(
@@ -298,16 +349,29 @@ async def get_dashboard_stats(
         )
         .order_by(Subscription.created_at.desc())
         .limit(1)
+        .scalar_subquery()
     )
-    current_plan = plan_result.scalar_one_or_none() or "Free"
+
+    row = (
+        await db.execute(
+            select(
+                profiles_subq.label("active_profiles"),
+                changes_subq.label("changes_this_month"),
+                unread_subq.label("unread_notifications"),
+                credit_subq.label("remaining_credits"),
+                storage_subq.label("storage_used_bytes"),
+                plan_subq.label("current_plan"),
+            )
+        )
+    ).one()
 
     return DashboardStats(
-        active_profiles=profiles_count.scalar_one(),
-        changes_this_month=changes_count.scalar_one(),
-        unread_notifications=unread_count.scalar_one(),
-        remaining_credits=balance,
-        storage_used_bytes=storage_used,
-        current_plan=current_plan,
+        active_profiles=int(row.active_profiles or 0),
+        changes_this_month=int(row.changes_this_month or 0),
+        unread_notifications=int(row.unread_notifications or 0),
+        remaining_credits=int(row.remaining_credits or 0),
+        storage_used_bytes=int(row.storage_used_bytes or 0),
+        current_plan=row.current_plan or "Free",
     )
 
 
@@ -430,6 +494,7 @@ async def delete_account(
     )
     await db.delete(user)
     await db.commit()
+    _evict_provisioned_user(db, parsed_id)
 
     if settings.SUPABASE_SERVICE_ROLE_KEY:
         async with get_supabase_admin_client() as client:

@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "ProfilePulse"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
+    SQL_ECHO: bool = False
     API_PREFIX: str = "/api/v1"
     CORS_ORIGINS: list[str] = ["http://localhost:3000"]
 

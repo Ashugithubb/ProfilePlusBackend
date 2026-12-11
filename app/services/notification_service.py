@@ -58,14 +58,6 @@ async def list_notifications(
         change_type=change_type,
     )
 
-    total_stmt = (
-        select(func.count())
-        .select_from(Notification)
-        .outerjoin(ProfileChange, Notification.change_id == ProfileChange.id)
-        .where(and_(*conditions))
-    )
-    total = int((await db.execute(total_stmt)).scalar_one() or 0)
-
     rows_stmt = (
         select(Notification, ProfileChange, MonitoredProfile)
         .outerjoin(ProfileChange, Notification.change_id == ProfileChange.id)
@@ -76,6 +68,27 @@ async def list_notifications(
         .offset(offset)
     )
     rows = (await db.execute(rows_stmt)).all()
+
+    unread_subq = (
+        select(func.count())
+        .select_from(Notification)
+        .where(Notification.user_id == user_id, Notification.is_read.is_(False))
+        .scalar_subquery()
+    )
+    if offset == 0 and len(rows) < limit:
+        total = len(rows)
+        unread_count = int((await db.execute(select(unread_subq))).scalar_one() or 0)
+    else:
+        total_subq = (
+            select(func.count())
+            .select_from(Notification)
+            .outerjoin(ProfileChange, Notification.change_id == ProfileChange.id)
+            .where(and_(*conditions))
+            .scalar_subquery()
+        )
+        counts_row = (await db.execute(select(total_subq.label("total"), unread_subq.label("unread")))).one()
+        total = int(counts_row.total or 0)
+        unread_count = int(counts_row.unread or 0)
 
     items = []
     for notif, change, profile in rows:
@@ -98,7 +111,6 @@ async def list_notifications(
             }
         )
 
-    unread_count = await get_unread_count(db, user_id)
     return {
         "items": items,
         "total": total,

@@ -128,14 +128,6 @@ async def list_activity_history(
         search=search,
     )
 
-    total_stmt = (
-        select(func.count())
-        .select_from(ProfileChange)
-        .join(MonitoredProfile, ProfileChange.profile_id == MonitoredProfile.id)
-        .where(and_(*conditions))
-    )
-    total = int((await db.execute(total_stmt)).scalar_one() or 0)
-
     rows_stmt = (
         select(ProfileChange, MonitoredProfile)
         .join(MonitoredProfile, ProfileChange.profile_id == MonitoredProfile.id)
@@ -145,6 +137,17 @@ async def list_activity_history(
         .offset(offset)
     )
     rows = (await db.execute(rows_stmt)).all()
+
+    if offset == 0 and len(rows) < limit:
+        total = len(rows)
+    else:
+        total_stmt = (
+            select(func.count())
+            .select_from(ProfileChange)
+            .join(MonitoredProfile, ProfileChange.profile_id == MonitoredProfile.id)
+            .where(and_(*conditions))
+        )
+        total = int((await db.execute(total_stmt)).scalar_one() or 0)
 
     change_ids = [ch.id for ch, _ in rows]
     saved_ids: set[uuid.UUID] = set()

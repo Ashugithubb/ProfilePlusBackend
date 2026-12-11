@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.routes.auth import ensure_user_provisioned
+from app.api.routes.auth import ensure_user_id_provisioned
 from app.core.auth import get_current_user_claims, get_current_user_id
 from app.core.database import get_db
 from app.models.vault import VaultFile
@@ -228,7 +228,7 @@ async def vault_usage(
     """Get cloud storage usage breakdown, largest files, and recent uploads."""
     user_meta = claims.get("user_metadata") or {}
     app_meta = claims.get("app_metadata") or {}
-    user = await ensure_user_provisioned(
+    uid = await ensure_user_id_provisioned(
         db=db,
         user_id=claims["sub"],
         email=claims.get("email", ""),
@@ -237,7 +237,7 @@ async def vault_usage(
         email_verified=claims.get("email_confirmed_at") is not None or bool(user_meta.get("email_verified")),
         auth_provider=app_meta.get("provider", "email"),
     )
-    return await get_vault_usage(db, user.id, include_lists=True)
+    return await get_vault_usage(db, uid, include_lists=True)
 
 
 @router.get("/files", response_model=VaultFileListResponse)
@@ -257,7 +257,7 @@ async def list_files(
     """List vault files with filtering, sorting, and pagination (enforces Vault PIN if set)."""
     user_meta = claims.get("user_metadata") or {}
     app_meta = claims.get("app_metadata") or {}
-    user = await ensure_user_provisioned(
+    uid = await ensure_user_id_provisioned(
         db=db,
         user_id=claims["sub"],
         email=claims.get("email", ""),
@@ -266,11 +266,11 @@ async def list_files(
         email_verified=claims.get("email_confirmed_at") is not None or bool(user_meta.get("email_verified")),
         auth_provider=app_meta.get("provider", "email"),
     )
-    await _require_unlocked_vault(db, user.id, x_vault_session)
+    await _require_unlocked_vault(db, uid, x_vault_session)
     try:
         return await list_vault_files(
             db=db,
-            user_id=user.id,
+            user_id=uid,
             file_type=file_type,
             favourites_only=favourites_only,
             recent_only=recent_only,

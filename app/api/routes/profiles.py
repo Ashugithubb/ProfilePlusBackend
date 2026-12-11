@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user_claims, get_current_user_id
 from app.core.database import get_db
-from app.api.routes.auth import ensure_user_provisioned
+from app.api.routes.auth import ensure_user_id_provisioned, ensure_user_provisioned
 from app.models.monitoring import MonitoredProfile, ProfileChange, ProfileSnapshot
 from app.models.vault import VaultFile
 from app.schemas.monitoring import (
@@ -26,6 +26,7 @@ from app.services.credit_service import (
     InsufficientCreditsError,
     estimate_monthly_credits,
     get_credit_balance,
+    get_credits_and_plan_limits,
     get_user_plan_limits,
     validate_frequency,
 )
@@ -168,7 +169,7 @@ async def list_profiles(
     """List the authenticated user's monitored profiles and plan quotas."""
     user_meta = claims.get("user_metadata") or {}
     app_meta = claims.get("app_metadata") or {}
-    user = await ensure_user_provisioned(
+    uid = await ensure_user_id_provisioned(
         db=db,
         user_id=claims["sub"],
         email=claims.get("email", ""),
@@ -181,14 +182,13 @@ async def list_profiles(
     res = await db.execute(
         select(MonitoredProfile)
         .where(
-            MonitoredProfile.user_id == user.id,
+            MonitoredProfile.user_id == uid,
             MonitoredProfile.status != "removed",
         )
         .order_by(MonitoredProfile.created_at.desc())
     )
     profiles = [MonitoredProfileResponse.model_validate(p) for p in res.scalars().all()]
-    balance = await get_credit_balance(db, user.id)
-    limits = await get_user_plan_limits(db, user.id)
+    balance, limits = await get_credits_and_plan_limits(db, uid)
     return {
         "profiles": profiles,
         "remaining_credits": balance,
@@ -287,27 +287,30 @@ async def get_profile_detail(
         select(ProfileSnapshot)
         .where(ProfileSnapshot.profile_id == profile.id)
         .order_by(ProfileSnapshot.captured_at.desc())
-        .limit(1)
+        .limit(50)
     )
-    snap = snap_res.scalar_one_or_none()
-    snap_dto = None
-    if snap is not None:
+    snap_rows = snap_res.scalars().all()
+    snapshots: list[SnapshotResponse] = []
+    for snap in snap_rows:
         signed_pic = await storage_service.get_signed_url(snap.profile_pic_storage_key)
-        snap_dto = SnapshotResponse(
-            id=str(snap.id),
-            display_name=snap.display_name,
-            biography=snap.biography,
-            profile_pic_url=snap.profile_pic_url,
-            profile_pic_signed_url=signed_pic,
-            followers_count=snap.followers_count,
-            following_count=snap.following_count,
-            posts_count=snap.posts_count,
-            is_private=snap.is_private,
-            is_verified=snap.is_verified,
-            external_url=snap.external_url,
-            captured_at=snap.captured_at,
-            is_saved_to_vault=_is_snapshot_saved(profile.username, snap, saved_file_names, saved_snapshot_ids),
+        snapshots.append(
+            SnapshotResponse(
+                id=str(snap.id),
+                display_name=snap.display_name,
+                biography=snap.biography,
+                profile_pic_url=snap.profile_pic_url,
+                profile_pic_signed_url=signed_pic,
+                followers_count=snap.followers_count,
+                following_count=snap.following_count,
+                posts_count=snap.posts_count,
+                is_private=snap.is_private,
+                is_verified=snap.is_verified,
+                external_url=snap.external_url,
+                captured_at=snap.captured_at,
+                is_saved_to_vault=_is_snapshot_saved(profile.username, snap, saved_file_names, saved_snapshot_ids),
+            )
         )
+    snap_dto = snapshots[0] if snapshots else None
 
     recent_changes: list[ChangeResponse] = []
     for ch in change_rows:
@@ -334,6 +337,7 @@ async def get_profile_detail(
     return ProfileDetailResponse(
         profile=MonitoredProfileResponse.model_validate(profile),
         latest_snapshot=snap_dto,
+        snapshots=snapshots,
         recent_changes=recent_changes,
         remaining_credits=balance,
     )

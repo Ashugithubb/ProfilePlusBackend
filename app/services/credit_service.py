@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import Optional
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -97,6 +97,60 @@ async def get_credit_balance(db: AsyncSession, user_id: uuid.UUID) -> int:
     )
     balance = result.scalar_one_or_none()
     return balance if balance is not None else 0
+
+
+async def get_credits_and_plan_limits(
+    db: AsyncSession, user_id: uuid.UUID
+) -> tuple[int, dict[str, int | str]]:
+    """Fetch credit balance and active monitoring plan limits in one DB round-trip."""
+    credit_subq = (
+        select(CreditTransaction.balance_after)
+        .where(CreditTransaction.user_id == user_id)
+        .order_by(CreditTransaction.created_at.desc(), CreditTransaction.id.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    plan_cte = (
+        select(
+            Plan.display_name,
+            Plan.monthly_credits,
+            Plan.max_profiles,
+            Plan.history_retention_days,
+        )
+        .join(Subscription, Subscription.plan_id == Plan.id)
+        .where(
+            Subscription.user_id == user_id,
+            Subscription.subscription_type == "monitoring",
+            Subscription.status == "active",
+        )
+        .order_by(Subscription.created_at.desc())
+        .limit(1)
+        .subquery()
+    )
+    dummy = select(literal(1).label("one")).subquery()
+    row = (
+        await db.execute(
+            select(
+                credit_subq.label("balance"),
+                plan_cte.c.display_name,
+                plan_cte.c.monthly_credits,
+                plan_cte.c.max_profiles,
+                plan_cte.c.history_retention_days,
+            )
+            .select_from(dummy)
+            .outerjoin(plan_cte, true())
+        )
+    ).one()
+
+    return (
+        int(row.balance if row.balance is not None else 0),
+        {
+            "plan_name": row.display_name or "Free",
+            "monthly_credits": row.monthly_credits or settings.FREE_MONTHLY_CREDITS,
+            "max_profiles": row.max_profiles or settings.FREE_MAX_PROFILES,
+            "history_retention_days": row.history_retention_days or settings.FREE_HISTORY_RETENTION_DAYS,
+        },
+    )
 
 
 async def get_credit_summary(db: AsyncSession, user_id: uuid.UUID) -> dict[str, int | str]:

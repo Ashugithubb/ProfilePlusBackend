@@ -120,8 +120,7 @@ class StorageService:
             return None
         clean_key = object_key.lstrip("/")
         if self.use_r2 and self._client is not None:
-            return await asyncio.to_thread(
-                self._client.generate_presigned_url,
+            return self._client.generate_presigned_url(
                 "get_object",
                 Params={"Bucket": self.bucket_name, "Key": clean_key},
                 ExpiresIn=expires_in,
@@ -141,8 +140,7 @@ class StorageService:
             return None
         clean_key = object_key.lstrip("/")
         if self.use_r2 and self._client is not None:
-            return await asyncio.to_thread(
-                self._client.generate_presigned_url,
+            return self._client.generate_presigned_url(
                 "get_object",
                 Params={"Bucket": self.bucket_name, "Key": clean_key},
                 ExpiresIn=expires_in,

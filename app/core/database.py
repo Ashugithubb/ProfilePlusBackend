@@ -39,7 +39,7 @@ def get_async_connect_args(database_url: str) -> dict:
 DATABASE_URL = get_async_database_url(settings.DATABASE_URL)
 
 _engine_kwargs: dict = {
-    "echo": settings.DEBUG,
+    "echo": settings.SQL_ECHO,
     "pool_pre_ping": True,
 }
 if DATABASE_URL.startswith("postgresql+asyncpg://"):

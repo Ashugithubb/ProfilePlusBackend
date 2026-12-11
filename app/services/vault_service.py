@@ -7,7 +7,7 @@ import uuid
 
 import httpx
 from PIL import Image
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, case, func, literal, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -133,28 +133,57 @@ async def _serialize_vault_file(vf: VaultFile) -> dict:
 
 async def get_vault_usage(db: AsyncSession, user_id: uuid.UUID, include_lists: bool = True) -> dict:
     """Calculate storage usage metrics, counts, largest files, and recent uploads."""
-    plan_name, total_bytes = await get_storage_quota(db, user_id)
-
-    agg_res = await db.execute(
+    plan_cte = (
+        select(Plan.display_name, Plan.storage_bytes)
+        .join(Subscription, Subscription.plan_id == Plan.id)
+        .where(
+            Subscription.user_id == user_id,
+            Subscription.subscription_type.in_(["storage", "backup"]),
+            Subscription.status == "active",
+        )
+        .order_by(Plan.storage_bytes.desc())
+        .limit(1)
+        .subquery()
+    )
+    usage_agg = (
         select(
-            VaultFile.file_type,
-            func.count(VaultFile.id),
-            func.coalesce(func.sum(VaultFile.file_size_bytes), 0),
+            func.coalesce(func.sum(case((VaultFile.file_type == "image", 1), else_=0)), 0).label("image_count"),
+            func.coalesce(func.sum(case((VaultFile.file_type == "video", 1), else_=0)), 0).label("video_count"),
+            func.coalesce(
+                func.sum(case((VaultFile.file_type == "image", VaultFile.file_size_bytes), else_=0)), 0
+            ).label("image_bytes"),
+            func.coalesce(
+                func.sum(case((VaultFile.file_type == "video", VaultFile.file_size_bytes), else_=0)), 0
+            ).label("video_bytes"),
         )
         .where(VaultFile.user_id == user_id)
-        .group_by(VaultFile.file_type)
+        .subquery()
     )
-    image_count = 0
-    video_count = 0
-    image_bytes = 0
-    video_bytes = 0
-    for ftype, cnt, total_sz in agg_res.all():
-        if ftype == "image":
-            image_count = int(cnt or 0)
-            image_bytes = int(total_sz or 0)
-        elif ftype == "video":
-            video_count = int(cnt or 0)
-            video_bytes = int(total_sz or 0)
+    dummy = select(literal(1).label("one")).subquery()
+    summary = (
+        await db.execute(
+            select(
+                plan_cte.c.display_name,
+                plan_cte.c.storage_bytes,
+                usage_agg.c.image_count,
+                usage_agg.c.video_count,
+                usage_agg.c.image_bytes,
+                usage_agg.c.video_bytes,
+            )
+            .select_from(dummy)
+            .outerjoin(plan_cte, true())
+            .outerjoin(usage_agg, true())
+        )
+    ).one()
+
+    plan_name = (
+        summary.display_name if summary.display_name and summary.storage_bytes else "Free (500 MB)"
+    )
+    total_bytes = int(summary.storage_bytes) if summary.storage_bytes else settings.FREE_STORAGE_BYTES
+    image_count = int(summary.image_count or 0)
+    video_count = int(summary.video_count or 0)
+    image_bytes = int(summary.image_bytes or 0)
+    video_bytes = int(summary.video_bytes or 0)
 
     used_bytes = image_bytes + video_bytes
     remaining_bytes = max(0, total_bytes - used_bytes)
@@ -514,9 +543,6 @@ async def list_vault_files(
     }
     order_clause = sort_map.get(sort_by, VaultFile.created_at.desc())
 
-    total = int(
-        (await db.execute(select(func.count()).select_from(VaultFile).where(and_(*conditions)))).scalar_one() or 0
-    )
     rows = (
         await db.execute(
             select(VaultFile)
@@ -526,6 +552,14 @@ async def list_vault_files(
             .offset(offset)
         )
     ).scalars().all()
+
+    if offset == 0 and len(rows) < limit:
+        total = len(rows)
+    else:
+        total = int(
+            (await db.execute(select(func.count()).select_from(VaultFile).where(and_(*conditions)))).scalar_one()
+            or 0
+        )
 
     files = [await _serialize_vault_file(vf) for vf in rows]
     usage = await get_vault_usage(db, user_id, include_lists=False)
@@ -584,67 +618,71 @@ async def delete_vault_file(db: AsyncSession, user_id: uuid.UUID, file_id: uuid.
 
 
 async def list_folders(db: AsyncSession, user_id: uuid.UUID) -> list[dict]:
-    folders = (
-        await db.execute(
-            select(VaultFolder)
-            .where(VaultFolder.user_id == user_id)
-            .order_by(VaultFolder.sort_order.asc(), VaultFolder.created_at.asc())
-        )
-    ).scalars().all()
-
-    counts_res = await db.execute(
+    stats_subq = (
         select(
-            VaultFile.folder_id,
-            func.count(VaultFile.id),
-            func.coalesce(func.sum(VaultFile.file_size_bytes), 0),
+            VaultFile.folder_id.label("folder_id"),
+            func.count(VaultFile.id).label("file_count"),
+            func.coalesce(func.sum(VaultFile.file_size_bytes), 0).label("total_bytes"),
         )
         .where(VaultFile.user_id == user_id, VaultFile.folder_id.isnot(None))
         .group_by(VaultFile.folder_id)
+        .subquery()
     )
-    stats = {fid: (int(cnt), int(sz)) for fid, cnt, sz in counts_res.all()}
-
-    folder_ids = {f.id for f in folders}
-    covers: dict[uuid.UUID, tuple[Optional[str], Optional[str]]] = {}
-    if folder_ids:
-        cover_rows = (
-            await db.execute(
-                select(
-                    VaultFile.id,
-                    VaultFile.user_id,
-                    VaultFile.folder_id,
-                    VaultFile.file_type,
-                    VaultFile.storage_object_key,
-                    VaultFile.thumbnail_object_key,
-                )
-                .where(
-                    VaultFile.user_id == user_id,
-                    VaultFile.folder_id.isnot(None),
-                )
-                .order_by(VaultFile.created_at.desc())
+    ranked_covers = (
+        select(
+            VaultFile.id.label("file_id"),
+            VaultFile.user_id.label("file_user_id"),
+            VaultFile.folder_id.label("folder_id"),
+            VaultFile.file_type.label("file_type"),
+            VaultFile.storage_object_key.label("storage_object_key"),
+            VaultFile.thumbnail_object_key.label("thumbnail_object_key"),
+            func.row_number()
+            .over(partition_by=VaultFile.folder_id, order_by=VaultFile.created_at.desc())
+            .label("rn"),
+        )
+        .where(VaultFile.user_id == user_id, VaultFile.folder_id.isnot(None))
+        .subquery()
+    )
+    rows = (
+        await db.execute(
+            select(
+                VaultFolder,
+                func.coalesce(stats_subq.c.file_count, 0).label("file_count"),
+                func.coalesce(stats_subq.c.total_bytes, 0).label("total_bytes"),
+                ranked_covers.c.file_id,
+                ranked_covers.c.file_user_id,
+                ranked_covers.c.file_type,
+                ranked_covers.c.storage_object_key,
+                ranked_covers.c.thumbnail_object_key,
             )
-        ).all()
-        for file_id, uid, fid, ftype, storage_key, thumb_key in cover_rows:
-            if fid in folder_ids and fid not in covers:
-                cover_url = await _resolve_vault_thumb_url(
-                    file_id, uid, storage_key, thumb_key
-                )
-                covers[fid] = (cover_url, ftype)
-                if len(covers) == len(folder_ids):
-                    break
+            .outerjoin(stats_subq, VaultFolder.id == stats_subq.c.folder_id)
+            .outerjoin(
+                ranked_covers,
+                and_(VaultFolder.id == ranked_covers.c.folder_id, ranked_covers.c.rn == 1),
+            )
+            .where(VaultFolder.user_id == user_id)
+            .order_by(VaultFolder.sort_order.asc(), VaultFolder.created_at.asc())
+        )
+    ).all()
 
-    return [
-        {
-            "id": str(f.id),
-            "folder_name": f.folder_name,
-            "sort_order": f.sort_order,
-            "file_count": stats.get(f.id, (0, 0))[0],
-            "total_bytes": stats.get(f.id, (0, 0))[1],
-            "cover_url": covers.get(f.id, (None, None))[0],
-            "cover_type": covers.get(f.id, (None, None))[1],
-            "created_at": f.created_at,
-        }
-        for f in folders
-    ]
+    items: list[dict] = []
+    for folder, file_count, total_bytes, file_id, file_uid, ftype, storage_key, thumb_key in rows:
+        cover_url: Optional[str] = None
+        if file_id is not None and file_uid is not None and storage_key:
+            cover_url = await _resolve_vault_thumb_url(file_id, file_uid, storage_key, thumb_key)
+        items.append(
+            {
+                "id": str(folder.id),
+                "folder_name": folder.folder_name,
+                "sort_order": folder.sort_order,
+                "file_count": int(file_count or 0),
+                "total_bytes": int(total_bytes or 0),
+                "cover_url": cover_url,
+                "cover_type": ftype,
+                "created_at": folder.created_at,
+            }
+        )
+    return items
 
 
 async def create_folder(db: AsyncSession, user_id: uuid.UUID, folder_name: str) -> dict:

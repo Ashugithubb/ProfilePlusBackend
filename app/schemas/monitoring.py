@@ -93,5 +93,6 @@ class MonitoredProfileResponse(BaseModel):
 class ProfileDetailResponse(BaseModel):
     profile: MonitoredProfileResponse
     latest_snapshot: Optional[SnapshotResponse] = None
+    snapshots: list[SnapshotResponse] = []
     recent_changes: list[ChangeResponse] = []
     remaining_credits: int = 0

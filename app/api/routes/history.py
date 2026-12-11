@@ -6,7 +6,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.routes.auth import ensure_user_provisioned
+from app.api.routes.auth import ensure_user_id_provisioned
 from app.core.auth import get_current_user_claims, get_current_user_id
 from app.core.database import get_db
 from app.schemas.history import HistoryItemResponse, HistoryListResponse
@@ -61,7 +61,7 @@ async def list_history(
     """List activity history events for the authenticated user."""
     user_meta = claims.get("user_metadata") or {}
     app_meta = claims.get("app_metadata") or {}
-    user = await ensure_user_provisioned(
+    user_id = await ensure_user_id_provisioned(
         db=db,
         user_id=claims["sub"],
         email=claims.get("email", ""),
@@ -72,7 +72,7 @@ async def list_history(
     )
     return await list_activity_history(
         db=db,
-        user_id=user.id,
+        user_id=user_id,
         platform=platform,
         profile_id=_parse_optional_uuid(profile_id),
         change_type=change_type,
